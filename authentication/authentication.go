@@ -1,9 +1,15 @@
 package authentication
 
 import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
+	"sync"
+	"time"
 
 	"encoding/json"
 	"errors"
@@ -32,6 +38,11 @@ type Parameters struct {
 	LoginPageHTML string
 	OAuthScopes   []string
 	BaseURL       string
+	// AuthorizeOperator reports whether a login request comes from an operator
+	// allowed to replace the stored Google credential. When nil, LoginHandler
+	// requires HTTP basic auth with the OAUTH_SETUP_SECRET password, and refuses
+	// every login if that variable is empty.
+	AuthorizeOperator func(req *http.Request) bool
 }
 
 var parameters = Parameters{}
@@ -48,7 +59,77 @@ func New(params Parameters) {
 	}
 }
 
-var oauthState = "why do i need you??"
+const (
+	loginCookieName = "google_login"
+	loginTTL        = 10 * time.Minute
+)
+
+type pendingLogin struct {
+	binding string
+	expires time.Time
+}
+
+// pendingLogins holds the state of each operator-authorized login until its
+// callback consumes it.
+var (
+	pendingLoginsMu sync.Mutex
+	pendingLogins   = map[string]pendingLogin{}
+)
+
+func randomToken() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+func operatorAuthorized(req *http.Request) bool {
+	if parameters.AuthorizeOperator != nil {
+		return parameters.AuthorizeOperator(req)
+	}
+	secret := os.Getenv("OAUTH_SETUP_SECRET")
+	if secret == "" {
+		return false
+	}
+	_, password, ok := req.BasicAuth()
+	return ok && subtle.ConstantTimeCompare([]byte(password), []byte(secret)) == 1
+}
+
+func beginLogin() (state string, binding string, err error) {
+	if state, err = randomToken(); err != nil {
+		return "", "", err
+	}
+	if binding, err = randomToken(); err != nil {
+		return "", "", err
+	}
+	now := time.Now()
+	pendingLoginsMu.Lock()
+	defer pendingLoginsMu.Unlock()
+	for key, login := range pendingLogins {
+		if now.After(login.expires) {
+			delete(pendingLogins, key)
+		}
+	}
+	pendingLogins[state] = pendingLogin{binding: binding, expires: now.Add(loginTTL)}
+	return state, binding, nil
+}
+
+// consumeLogin removes the pending login for state and reports whether it was
+// issued to the browser presenting binding and has not expired.
+func consumeLogin(state, binding string) bool {
+	if state == "" || binding == "" {
+		return false
+	}
+	pendingLoginsMu.Lock()
+	login, ok := pendingLogins[state]
+	if ok {
+		delete(pendingLogins, state)
+	}
+	pendingLoginsMu.Unlock()
+	return ok && time.Now().Before(login.expires) &&
+		subtle.ConstantTimeCompare([]byte(login.binding), []byte(binding)) == 1
+}
 
 func saveToken(token *oauth2.Token) error {
 	fmt.Println("saving token to file")
@@ -109,14 +190,40 @@ func GetClient() (*http.Client, error) {
 
 /*LoginHandler main controller method which redirects the browser to a page to authorize the app*/
 func LoginHandler(res http.ResponseWriter, req *http.Request) {
-	url := oauthConfig.AuthCodeURL(oauthState)
+	if !operatorAuthorized(req) {
+		fmt.Println("refusing google login from unauthorized caller")
+		if parameters.AuthorizeOperator == nil {
+			res.Header().Set("WWW-Authenticate", `Basic realm="google-login"`)
+		}
+		http.Error(res, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	state, binding, err := beginLogin()
+	if err != nil {
+		http.Error(res, "cannot start login", http.StatusInternalServerError)
+		return
+	}
+	http.SetCookie(res, &http.Cookie{
+		Name:     loginCookieName,
+		Value:    binding,
+		Path:     "/",
+		MaxAge:   int(loginTTL / time.Second),
+		HttpOnly: true,
+		Secure:   strings.HasPrefix(oauthConfig.RedirectURL, "https://"),
+		SameSite: http.SameSiteLaxMode,
+	})
+	url := oauthConfig.AuthCodeURL(state)
 	http.Redirect(res, req, url, http.StatusTemporaryRedirect)
 }
 
 /*RedirectHandler this is where the google page redirects to send the token information*/
 func RedirectHandler(res http.ResponseWriter, req *http.Request) {
-	state := req.FormValue("state")
-	if state != oauthState {
+	binding := ""
+	if cookie, err := req.Cookie(loginCookieName); err == nil {
+		binding = cookie.Value
+	}
+	http.SetCookie(res, &http.Cookie{Name: loginCookieName, Value: "", Path: "/", MaxAge: -1})
+	if !consumeLogin(req.FormValue("state"), binding) {
 		fmt.Println("invalid state variable received")
 		http.Redirect(res, req, parameters.BaseURL, http.StatusTemporaryRedirect)
 		return
