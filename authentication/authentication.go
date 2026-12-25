@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 
+	"github.com/aws/aws-sdk-go/aws/awserr"
 	"github.com/umar-muneer/go-careaxiom-utilities/filetransfer"
 
 	"golang.org/x/net/context"
@@ -92,7 +93,15 @@ func loadToken() (*oauth2.Token, error) {
 	}
 	token := &oauth2.Token{}
 	decodeErr := json.NewDecoder(s3Reader).Decode(token)
-	return token, decodeErr
+	if decodeErr == nil {
+		return token, nil
+	}
+	var awsErr awserr.Error
+	if errors.As(decodeErr, &awsErr) {
+		return nil, decodeErr
+	}
+	// Decoding errors can quote values from the stored credential, so they are not passed on.
+	return nil, errors.New("stored credential is not a valid token")
 }
 
 /*GetClient get an http client to talk to google spreadsheets*/
@@ -103,7 +112,7 @@ func GetClient() (*http.Client, error) {
 		return nil, errors.New("refresh token not found, cannot proceed further")
 	}
 	client := oauthConfig.Client(context.Background(), token)
-	fmt.Println("RT:", token.RefreshToken, ", AT:", token.AccessToken, ", Expiry:", token.Expiry)
+	fmt.Println("google client created")
 	return client, nil
 }
 
